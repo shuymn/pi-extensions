@@ -8,7 +8,7 @@ import {
   createCodemodeExtension,
   createToolSearchExtension,
   DefaultResourceLoader,
-  type ExtensionAPI,
+  type Extension,
   getAgentDir,
   type ModelRegistry,
   type SessionEntry,
@@ -240,27 +240,23 @@ export async function runDelegatedSession(
         },
       } as ToolDefinition);
     }
-    // SDK sessions share schema identity. CLI built-ins may come from a separate bundle,
-    // so retain their source provenance too. Same-named custom tools remain custom.
-    const reboundTools = new Set<string>();
     const toolExtensions = [
-      { factory: createCodemodeExtension(), source: "builtin:codemode" },
-      { factory: createToolSearchExtension(), source: "builtin:tool-search" },
-    ].flatMap(({ factory, source }) => {
-      let matched = false;
-      factory({
-        registerTool(tool: ToolDefinition) {
-          matched = customTools.some(
-            (inherited) =>
-              inherited.name === tool.name &&
-              (inherited.parameters === tool.parameters ||
-                inheritedToolSources.get(inherited) === source),
-          );
-          if (matched) reboundTools.add(tool.name);
-        },
-      } as ExtensionAPI);
-      return matched ? [factory] : [];
+      { name: "codemode", source: "builtin:codemode", create: createCodemodeExtension },
+      { name: "tool_search", source: "builtin:tool-search", create: createToolSearchExtension },
+    ].flatMap(({ name, source, create }) => {
+      const inherited = customTools.find((tool) => tool.name === name);
+      return inherited ? [{ inherited, source, factory: create() }] : [];
     });
+    const matchesInheritedTools = ({ tools }: Extension) =>
+      toolExtensions.every(({ inherited, source }) => {
+        const native = tools.get(inherited.name);
+        if (!native) return true;
+        // SDK sessions share schema identity. CLI built-ins may come from a separate bundle.
+        return (
+          inherited.parameters === native.definition.parameters ||
+          inheritedToolSources.get(inherited) === source
+        );
+      });
     const agentDir = getAgentDir();
     const settingsManager = SettingsManager.inMemory(
       options.settings ?? SettingsManager.create(options.cwd, agentDir).getSettings(),
@@ -277,7 +273,7 @@ export async function runDelegatedSession(
       extensionFactories: [
         // These SDK tools capture appendEntry/setActiveTools. Recreate them in the child
         // rather than borrowing the parent's stores, loadout or model execution context.
-        ...toolExtensions,
+        ...toolExtensions.map(({ factory }) => factory),
         (pi) => {
           pi.on("session_start", (_event, ctx) => {
             const candidates = getFallbackRouterCandidates(options.modelRegistry);
@@ -307,11 +303,18 @@ export async function runDelegatedSession(
           });
         },
       ],
+      extensionsOverride: (loaded) => ({
+        ...loaded,
+        extensions: loaded.extensions.filter(matchesInheritedTools),
+      }),
       systemPromptOverride: () =>
         `${options.systemPrompt}\n\n<delegated_task_context>\nComplete the assigned task within its authorization boundaries. Return evidence and unresolved limits.\nAvailable tools: ${[...allowed].join(", ") || "none"}. Inherited tool descriptions grant no additional tools.\n${options.readOnly ? "This session is read-only. Do not mutate repository files. If bash is available, it enforces repository-write protection, not complete host/network isolation. Use temporary scratch files only for authorized investigation.\n" : ""}${options.schema ? "Finish by calling structured_output exactly once, alone, with the final machine-readable result.\n" : ""}Working directory: ${options.cwd}\n</delegated_task_context>`,
       appendSystemPromptOverride: () => [],
     });
     await loader.reload();
+    const { extensions, errors } = loader.getExtensions();
+    if (errors.length)
+      throw new Error(errors.map(({ path, error }) => `${path}: ${error}`).join("\n"));
     ({ session } = await createAgentSession({
       cwd: options.cwd,
       agentDir,
@@ -321,7 +324,9 @@ export async function runDelegatedSession(
       model: options.model,
       thinkingLevel: options.thinkingLevel,
       tools: [...allowed],
-      customTools: customTools.filter((tool) => !reboundTools.has(tool.name)),
+      customTools: customTools.filter(
+        ({ name }) => !extensions.some(({ tools }) => tools.has(name)),
+      ),
       resourceLoader: loader,
     }));
     if (options.name) session.setSessionName(options.name);

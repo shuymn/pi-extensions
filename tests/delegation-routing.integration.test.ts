@@ -14,6 +14,7 @@ import {
   type Provider,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
   createCodemodeExtension,
@@ -950,8 +951,17 @@ test("WHEN SDK codemode and discovery are inherited, their state and tool access
   );
   session.setActiveToolsByName(["spawn_subagent", "codemode", "tool_search"]);
   const initialTools = session.getActiveToolNames();
+  const codemode = createCodemodeExtension();
+  const beforeStart = mock();
+  const factory = mock<ExtensionFactory>((pi) => {
+    pi.on("before_agent_start", beforeStart);
+    return codemode(pi);
+  });
+  const create = spyOn(sdk, "createCodemodeExtension").mockReturnValue(factory);
   try {
     await session.prompt("parent-codemode");
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(beforeStart).toHaveBeenCalledTimes(1);
     expect(probe).toHaveBeenCalledTimes(1);
     expect(session.getActiveToolNames()).toEqual(initialTools);
     expect(
@@ -976,6 +986,7 @@ test("WHEN SDK codemode and discovery are inherited, their state and tool access
       ),
     ).toMatchObject({ isError: false });
   } finally {
+    create.mockRestore();
     session.dispose();
   }
 }, 15_000);
