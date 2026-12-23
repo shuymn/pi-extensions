@@ -1,11 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import {
-  isOpenAIResponsesModel,
-  OPENAI_FAST_ICON,
-  OPENAI_FAST_STATUS_KEY,
-} from "../../lib/openai-fast";
 import { isTuiMode } from "../../lib/tui";
 
 const ICON_BRANCH = "";
@@ -73,12 +68,6 @@ function modelName(model: unknown, ambiguousModelNames: ReadonlySet<string>): st
   return typeof provider === "string" ? `${provider}/${name}` : name;
 }
 
-function modelPrefix(model: unknown, extensionStatuses: ReadonlyMap<string, string>): string {
-  return extensionStatuses.has(OPENAI_FAST_STATUS_KEY) && isOpenAIResponsesModel(model)
-    ? `${OPENAI_FAST_ICON} `
-    : "";
-}
-
 function formatTime(date: Date): string {
   return date.toLocaleTimeString("ja-JP", { hour12: false });
 }
@@ -97,11 +86,9 @@ function formatDuration(ms: number): string {
 }
 
 export default function (pi: ExtensionAPI) {
-  let projectName = "";
   let lastReadyTime = formatTime(new Date());
   let requestFooterRender: (() => void) | undefined;
   const rerender = () => requestFooterRender?.();
-  let ambiguousModelNames = new Set<string>();
   let turnStartTime: number | undefined;
   let lastTurnDuration: number | undefined;
 
@@ -115,14 +102,14 @@ export default function (pi: ExtensionAPI) {
       .exec("git", ["rev-parse", "--show-toplevel"], { timeout: 1000 })
       .catch(() => undefined);
     const rootPath = root?.code === 0 ? root.stdout.trim() : "";
-    projectName = displayText(basename(rootPath || ctx.cwd));
+    const projectName = displayText(basename(rootPath || ctx.cwd));
 
     const modelNameCounts = new Map<string, number>();
     for (const model of ctx.modelRegistry.getAvailable()) {
       const name = modelBaseName(model);
       modelNameCounts.set(name, (modelNameCounts.get(name) ?? 0) + 1);
     }
-    ambiguousModelNames = new Set(
+    const ambiguousModelNames = new Set(
       [...modelNameCounts].filter(([, count]) => count > 1).map(([name]) => name),
     );
 
@@ -132,36 +119,31 @@ export default function (pi: ExtensionAPI) {
 
       return {
         invalidate() {},
-        render(width: number): string[] {
-          const parts: string[] = [
-            rgb(255, 200, 60, lastReadyTime),
-            rgb(80, 220, 255, projectName),
-          ];
+        render(width: number): readonly string[] {
+          let line = `${rgb(255, 200, 60, lastReadyTime)}${SEP}${rgb(80, 220, 255, projectName)}`;
 
           const branch = footerData.getGitBranch();
           if (branch) {
             const branchText = `${ICON_BRANCH} ${displayText(branch)}`;
-            parts[parts.length - 1] += ` on ${rgb(220, 120, 255, branchText)}`;
+            line += ` on ${rgb(220, 120, 255, branchText)}`;
           }
 
           const effort = pi.getThinkingLevel();
-          const modelStatusPrefix = modelPrefix(ctx.model, footerData.getExtensionStatuses());
           const displayModel = displayText(modelName(ctx.model, ambiguousModelNames));
-          const effortModel = `${modelStatusPrefix}${displayModel}・${effort}`;
-          const durationPart =
-            lastTurnDuration !== undefined
-              ? ` took ${rgb(255, 200, 60, formatDuration(lastTurnDuration))}`
-              : "";
-          parts[parts.length - 1] += ` via ${rgb(255, 80, 80, effortModel)}${durationPart}`;
+          const effortModel = `${displayModel}・${effort}`;
+          line += ` via ${rgb(255, 80, 80, effortModel)}`;
+          if (lastTurnDuration !== undefined) {
+            line += ` took ${rgb(255, 200, 60, formatDuration(lastTurnDuration))}`;
+          }
 
           // Pi uses the effective physical model's limits for virtual selections and
           // reports unknown usage after compaction. Do not divide by ctx.model's window.
-          const percent = ctx.getContextUsage()?.percent;
+          const percent = visibleWidth(line) < width ? ctx.getContextUsage()?.percent : undefined;
           if (typeof percent === "number" && Number.isFinite(percent)) {
-            parts.push(`ctx ${dot(percent, 80, 30)}`);
+            line += `${SEP}ctx ${dot(percent, 80, 30)}`;
           }
 
-          return [truncateToWidth(parts.join(SEP), width, "")];
+          return [truncateToWidth(line, width, "")];
         },
         dispose() {
           requestFooterRender = undefined;

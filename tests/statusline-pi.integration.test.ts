@@ -13,7 +13,7 @@ import {
   type AgentSession,
   createAgentSession,
   DefaultResourceLoader,
-  type ExtensionMode,
+  type ExtensionContext,
   type ExtensionUIContext,
   ModelRuntime,
   SessionManager,
@@ -23,7 +23,7 @@ import { stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/
 
 type FooterFactory = NonNullable<Parameters<ExtensionUIContext["setFooter"]>[0]>;
 
-async function fixture(mode: ExtensionMode = "tui") {
+async function fixture(mode: ExtensionContext["mode"] = "tui") {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "statusline-pi-日本語-")));
   let session: AgentSession | undefined;
   let footer: ReturnType<FooterFactory> | undefined;
@@ -46,8 +46,8 @@ async function fixture(mode: ExtensionMode = "tui") {
       modelsPath: null,
       refreshOnCreate: false,
     });
-    await modelRuntime.setRuntimeApiKey("anthropic", "offline-fixture-only");
-    const physical = modelRuntime.getModel("anthropic", "claude-sonnet-4-5")!;
+    await modelRuntime.setRuntimeApiKey("openai", "offline-fixture-only");
+    const physical = modelRuntime.getModel("openai", "gpt-6.3-astra")!;
     modelRuntime.registerVirtualModel({
       provider: "statusline-fixture",
       id: "router",
@@ -62,14 +62,15 @@ async function fixture(mode: ExtensionMode = "tui") {
     modelRuntime.getProvider(physical.provider)!.streamSimple = (model) => {
       requests.push(`${model.provider}/${model.id}`);
       const stream = createAssistantMessageEventStream();
+      const reply = fauxAssistantMessage("Offline response.");
+      const input = physical.contextWindow * 0.4;
       const response = {
-        ...fauxAssistantMessage("Offline response."),
+        ...reply,
         api: model.api,
         provider: model.provider,
         model: model.id,
+        usage: { ...reply.usage, input, totalTokens: input },
       };
-      response.usage.input = physical.contextWindow * 0.4;
-      response.usage.totalTokens = response.usage.input;
       stream.push({ type: "done", reason: "stop", message: response });
       stream.end();
       return stream;
@@ -118,6 +119,7 @@ async function fixture(mode: ExtensionMode = "tui") {
         footer = factory({ requestRender: () => renders++ } as unknown as TUI, baseUI.theme, {
           getGitBranch: () => branch,
           getExtensionStatuses: () => new Map(),
+          getAvailableProviderCount: () => 1,
           onBranchChange(callback) {
             branchListeners.add(callback);
             return () => branchListeners.delete(callback);
@@ -210,8 +212,8 @@ test("WHEN a virtual model routes a real SDK turn, the footer SHALL use Pi's phy
     await h.session.setModel(h.physical);
     expect(h.renders).toBeGreaterThan(beforeModel);
     expect(h.render()).toContain(`via ${h.physical.name}・high`);
-    h.session.setThinkingLevel("off");
-    expect(h.render()).toContain(`via ${h.physical.name}・off`);
+    h.session.setThinkingLevel("low");
+    expect(h.render()).toContain(`via ${h.physical.name}・low`);
 
     // Native compaction entries make Pi report unknown usage until a fresh response.
     h.session.sessionManager.appendCompaction("Offline summary", null, usage.tokens!);

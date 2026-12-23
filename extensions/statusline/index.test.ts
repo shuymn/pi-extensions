@@ -1,11 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 import type { ContextUsage, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import {
-  OPENAI_FAST_ICON,
-  OPENAI_FAST_STATUS_KEY,
-  OPENAI_FAST_STATUS_ON,
-} from "../../lib/openai-fast";
 import { createFakePi, type ExecCall, type ExecResult } from "../../tests/support/fake-pi";
 import statuslineExtension from "./index";
 
@@ -70,7 +65,6 @@ function setup(
   return {
     pi,
     ctx,
-    statuses,
     requestRender,
     unsubscribe,
     listeners,
@@ -82,7 +76,7 @@ function setup(
     },
     text(width = 500) {
       if (!footer) throw new Error("No custom footer installed");
-      return Bun.stripANSI(footer.render(width)[0]);
+      return Bun.stripANSI(footer.render(width)[0]!);
     },
     setBranch(value: string) {
       branch = value;
@@ -162,28 +156,6 @@ describe("statusline custom footer", () => {
   });
 
   test.each([
-    { model: { name: "gpt", provider: "openai", api: "openai-responses" }, indicator: true },
-    {
-      model: { name: "gpt", provider: "openai-codex", api: "openai-codex-responses" },
-      indicator: false,
-    },
-    { model: { name: "gpt", provider: "custom", api: "openai-responses" }, indicator: false },
-    { model: { name: "gpt", provider: "openai", api: "openai-completions" }, indicator: false },
-    { model: { name: "claude", provider: "anthropic" }, indicator: false },
-  ])("When OpenAI fast is enabled, its icon shall be limited to OpenAI Responses models: %j", async ({
-    model,
-    indicator,
-  }) => {
-    const f = setup({ model });
-    await f.emit("session_start");
-    expect(f.text()).not.toContain(OPENAI_FAST_ICON);
-    f.statuses.set(OPENAI_FAST_STATUS_KEY, OPENAI_FAST_STATUS_ON);
-    expect(f.text().includes(OPENAI_FAST_ICON)).toBe(indicator);
-    f.statuses.delete(OPENAI_FAST_STATUS_KEY);
-    expect(f.text()).not.toContain(OPENAI_FAST_ICON);
-  });
-
-  test.each([
     [{ displayName: "Display Model" }, "Display Model"],
     [{ id: "model-id" }, "model-id"],
     [{}, "model"],
@@ -213,12 +185,25 @@ describe("statusline custom footer", () => {
 
   test("When a virtual model has different limits, context usage shall use Pi's effective-model percentage", async () => {
     const f = setup({
-      model: { name: "Fallback", provider: "fallback", contextWindow: 1_000_000 },
+      model: { name: "Router", provider: "virtual", contextWindow: 1_000_000 },
       usage: { tokens: 25_000, contextWindow: 100_000, percent: 25 },
     });
     await f.emit("session_start");
     expect(f.text()).toContain("ctx ● 25%");
     expect(f.text()).not.toContain("ctx ● 3%");
+  });
+
+  test("When the footer fills the available width, it shall not request hidden context usage", async () => {
+    const f = setup();
+    await f.emit("session_start");
+    const prefix = f.text();
+    const width = visibleWidth(prefix);
+    const getContextUsage = mock(() => ({ tokens: 0, contextWindow: 100_000, percent: 0 }));
+    f.ctx.getContextUsage = getContextUsage;
+
+    expect(f.text(width)).toBe(prefix);
+    expect(getContextUsage).not.toHaveBeenCalled();
+    expect(f.text(width + 2)).toBe(`${prefix} |`);
   });
 
   test("When native compaction leaves usage unknown, the footer shall omit it until known", async () => {
