@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-test("Pi loads the declared optional capabilities, skills and prompt templates as a package", async () => {
+test("Pi loads only the minimal extensions package without skills or prompt templates", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-package-resources-"));
   const previousHome = process.env.HOME;
   // Pi also discovers ~/.agents/skills independently of agentDir.
@@ -20,32 +20,14 @@ test("Pi loads the declared optional capabilities, skills and prompt templates a
     await loader.reload();
     const loaded = loader.getExtensions();
     expect(loaded.errors).toEqual([]);
-    const paths = loaded.extensions.map((extension) => extension.path);
-    for (const name of [
-      "goal",
-      "one-shot",
-      "review",
-      "subagents",
-      "fallback-model",
-      "openai-fast",
-    ]) {
-      expect(paths.some((path) => path.endsWith(`/extensions/${name}/index.ts`))).toBe(true);
-    }
-    for (const name of ["compact", "commit", "create-pr", "dynamic-workflows", "codex-fast"]) {
-      expect(paths.some((path) => path.endsWith(`/extensions/${name}/index.ts`))).toBe(false);
-    }
-    expect(
-      loader
-        .getSkills()
-        .skills.map((skill) => skill.name)
-        .sort(),
-    ).toEqual(["research", "review"]);
-    expect(
-      loader
-        .getPrompts()
-        .prompts.map((prompt) => prompt.name)
-        .sort(),
-    ).toEqual(["impl", "plan"]);
+    const names = loaded.extensions
+      .map((extension) => extension.path)
+      .filter((path) => path.includes("/extensions/"))
+      .map((path) => path.split("/extensions/")[1])
+      .sort();
+    expect(names).toEqual(["add-dir/index.ts", "statusline/index.ts"]);
+    expect(loader.getSkills().skills).toEqual([]);
+    expect(loader.getPrompts().prompts).toEqual([]);
   } finally {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;

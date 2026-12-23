@@ -10,20 +10,19 @@
     "fmt:fix": "bunx biome check --write --linter-enabled=false .",
     "fmt:check": "bunx biome check --linter-enabled=false .",
     "typecheck": "bunx tsc --noEmit",
-    "test:integration": "bun test tests/ask-user-question-pi.integration.test.ts",
+    "test:integration": "bun test tests/package-resources.integration.test.ts tests/statusline-pi.integration.test.ts tests/add-dir-pi.integration.test.ts",
     "test": "find . -name '*.test.ts' -not -path './node_modules/*' -print0 | xargs -0 -n1 bun test",
     "check:fast": "bun run fmt:check && bun run lint && bun run typecheck",
     "check": "bun run check:fast && bun run test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.2",
-    "@earendil-works/pi-ai": "1.0.4",
-    "@earendil-works/pi-coding-agent": "1.0.4",
-    "@earendil-works/pi-tui": "1.0.4",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/bun": "1.4.5",
     "@types/node": "26.6.12",
     "lefthook": "2.3.3",
-    "typebox": "1.4.10",
     "typescript": "6.0.3"
   },
   "keywords": [
@@ -34,27 +33,16 @@
   "pi": {
     "extensions": [
       "./extensions"
-    ],
-    "prompts": [
-      "./prompts"
-    ],
-    "skills": [
-      "./skills"
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
+    "@earendil-works/pi-tui": "*"
   },
   "overrides": {
-    "@earendil-works/pi-agent-core": "1.0.4",
-    "@earendil-works/pi-ai": "1.0.4",
-    "@earendil-works/pi-coding-agent": "1.0.4",
-    "@earendil-works/pi-tui": "1.0.4"
-  },
-  "dependencies": {
-    "@anthropic-ai/sandbox-runtime": "^0.0.61"
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0"
   }
 }

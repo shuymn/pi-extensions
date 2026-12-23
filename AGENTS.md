@@ -8,7 +8,7 @@
 - When requirements are ambiguous, ask one concise question before implementation.
 - Prefer minimal, low-risk changes with clear rationale.
 - Keep capabilities open by default. Enforce explicit user restrictions and demonstrated failure cases narrowly; prefer task instructions over speculative permission machinery.
-- Review includes necessary fixes and verification unless the user explicitly requests no-fix; follow `skills/review/SKILL.md`.
+- Follow `docs/review.md` when reviewing repository changes.
 - Fix root causes; do not bypass checks, suppress errors, or skip failing verification.
 - Do not run destructive git commands unless explicitly requested.
 - Do not revert unrelated user changes.
