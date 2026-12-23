@@ -1,99 +1,49 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
-import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { installTypeboxMock } from "../../tests/support/typebox-mock";
+import {
+  createFakePi,
+  type ExecCall,
+  type ExecResult,
+  type FakeCommandDefinition,
+} from "../../tests/support/fake-pi";
+import addDirExtension from "./index";
 
-installTypeboxMock();
-
-type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
-type ExecFileImplementation = (
-  file: string,
-  args: string[],
-  options: unknown,
-  callback: ExecFileCallback,
-) => EventEmitter;
-
-let execFileImplementation: ExecFileImplementation = (_file, _args, _options, callback) => {
-  callback(new Error("execFile mock not configured"), "", "");
-  return new EventEmitter();
-};
-
-mock.module("node:child_process", () => ({
-  execFile: mock((file: string, args: string[], options: unknown, callback: ExecFileCallback) =>
-    execFileImplementation(file, args, options, callback),
-  ),
-}));
-
-mock.module("@earendil-works/pi-coding-agent", () => ({}));
-
-type NotifyLevel = "info" | "error";
-type CommandHandler = (args: string, ctx: FakeCommandContext) => Promise<void> | void;
-type CommandDefinition = {
-  description?: string;
+type CommandDefinition = FakeCommandDefinition & {
   getArgumentCompletions?: (
     argumentPrefix: string,
   ) => Promise<AutocompleteItem[] | null> | AutocompleteItem[] | null;
-  handler: CommandHandler;
-};
-type EventHandler = (event: any, ctx?: any) => Promise<any> | any;
-type ToolDefinition = {
-  name: string;
-  execute: (
-    toolCallId: string,
-    params: { url: string; directoryName?: string },
-    signal: AbortSignal | undefined,
-    onUpdate: unknown,
-    ctx: { cwd: string },
-  ) => Promise<unknown>;
-};
-
-type CloneResult = {
-  content: Array<{ type: "text"; text: string }>;
-  details: { name: string; path: string; ref?: string; subPath?: string; tempRoot: string };
+  handler: (args: string, ctx: FakeCommandContext) => Promise<void> | void;
 };
 
 type FakeCommandContext = {
   cwd: string;
-  ui: { notify: (message: string, level: NotifyLevel) => void };
+  hasUI?: boolean;
+  ui: { notify: (message: string, level: string) => void };
 };
 
-function createFakePi() {
-  const commands = new Map<string, CommandDefinition>();
-  const tools = new Map<string, ToolDefinition>();
-  const events = new Map<string, EventHandler[]>();
-  const appendedEntries: Array<{ type: string; data: unknown }> = [];
+const tempDirs: string[] = [];
 
-  return {
-    commands,
-    tools,
-    events,
-    appendedEntries,
-    registerCommand(name: string, definition: CommandDefinition) {
-      commands.set(name, definition);
-    },
-    registerTool(definition: ToolDefinition) {
-      tools.set(definition.name, definition);
-    },
-    on(eventName: string, handler: EventHandler) {
-      events.set(eventName, [...(events.get(eventName) ?? []), handler]);
-    },
-    appendEntry(type: string, data: unknown) {
-      appendedEntries.push({ type, data });
-    },
-  };
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function createTempDir(prefix = "add-dir-test-") {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(root);
+  return root;
 }
 
-function createCommandContext(cwd: string) {
-  const notifications: Array<{ message: string; level: NotifyLevel }> = [];
+function createCommandContext(cwd: string, hasUI = true) {
+  const notifications: Array<{ message: string; level: string }> = [];
   return {
     ctx: {
       cwd,
+      hasUI,
       ui: {
-        notify(message: string, level: NotifyLevel) {
+        notify(message: string, level: string) {
           notifications.push({ message, level });
         },
       },
@@ -102,70 +52,53 @@ function createCommandContext(cwd: string) {
   };
 }
 
-async function getAddDirCompletions(pi: ReturnType<typeof createFakePi>, prefix: string) {
-  return (await pi.commands.get("add-dir")?.getArgumentCompletions?.(prefix)) ?? null;
+function setup(exec?: (call: ExecCall) => ExecResult | Promise<ExecResult>) {
+  const pi = createFakePi<never, CommandDefinition>({ exec });
+  addDirExtension(pi as never);
+  return pi;
 }
 
-async function loadExtension() {
-  return (await import("./index")).default;
+async function startSession(pi: ReturnType<typeof setup>, cwd: string, branch: unknown[] = []) {
+  for (const handler of pi.getEventHandlers("session_start")) {
+    await handler({}, { cwd, sessionManager: { getBranch: () => branch } });
+  }
 }
 
-async function startSession(pi: ReturnType<typeof createFakePi>, cwd: string) {
-  await pi.events.get("session_start")![0]({}, { cwd, sessionManager: { getEntries: () => [] } });
-}
-
-async function createStartedPi(cwd: string) {
-  const extension = await loadExtension();
-  const pi = createFakePi();
-  extension(pi as never);
+async function createStartedPi(
+  cwd: string,
+  exec?: (call: ExecCall) => ExecResult | Promise<ExecResult>,
+) {
+  const pi = setup(exec);
   await startSession(pi, cwd);
   return pi;
 }
 
-async function createTempDir(prefix = "add-dir-test-") {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(root);
-  return root;
+async function getAddDirCompletions(pi: ReturnType<typeof setup>, prefix: string) {
+  return (await pi.commands.get("add-dir")?.getArgumentCompletions?.(prefix)) ?? null;
 }
 
-function mockGhqList(query: string, stdout: string, stderr = "") {
-  execFileImplementation = (file, args, _options, callback) => {
-    const child = new EventEmitter();
-    if (file !== "ghq" || args.join(" ") !== `list -p --exact -- ${query}`) {
-      callback(new Error(`Unexpected command: ${file} ${args.join(" ")}`), "", "");
-      return child;
+function ghqListExec(query: string, stdout: string, stderr = "", code = 0) {
+  return (call: ExecCall): ExecResult => {
+    if (call.command !== "ghq" || call.args.join(" ") !== `list -p --exact -- ${query}`) {
+      throw new Error(`Unexpected command: ${call.command} ${call.args.join(" ")}`);
     }
-
-    callback(null, stdout, stderr);
-    return child;
+    return { code, stdout, stderr };
   };
 }
-
-const tempDirs: string[] = [];
-
-afterEach(async () => {
-  execFileImplementation = (_file, _args, _options, callback) => {
-    callback(new Error("execFile mock not configured"), "", "");
-    return new EventEmitter();
-  };
-  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
 
 describe("add-dir extension", () => {
-  test("registers commands, lifecycle hooks, and github clone tool", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-
-    extension(pi as never);
+  test("registers slash commands and session lifecycle hooks without LLM tools", () => {
+    const pi = setup();
 
     expect([...pi.commands.keys()].sort()).toEqual(["add-dir", "list-dir", "remove-dir"]);
     expect(pi.commands.get("add-dir")!.description).toContain("ghq:<repo>");
     expect(pi.commands.get("add-dir")!.getArgumentCompletions).toBeFunction();
-    expect([...pi.tools.keys()]).toEqual(["github_clone_workspace"]);
+    expect([...pi.tools.keys()]).toEqual([]);
     expect([...pi.events.keys()].sort()).toEqual([
       "before_agent_start",
       "session_shutdown",
       "session_start",
+      "session_tree",
     ]);
   });
 
@@ -342,7 +275,9 @@ describe("add-dir extension", () => {
       { value: "../foo/", label: "../foo/" },
     ]);
 
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
+    for (const handler of pi.getEventHandlers("session_shutdown")) {
+      await handler({ reason: "quit" });
+    }
     await expect(getAddDirCompletions(pi, "../fo")).resolves.toBeNull();
 
     const secondRoot = await createTempDir();
@@ -378,15 +313,11 @@ describe("add-dir extension", () => {
   });
 
   test("adds a real directory, persists canonical state, lists it, and injects agent context", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const project = join(cwd, "project");
     await mkdir(project);
     const canonicalProject = await realpath(project);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
+    const pi = await createStartedPi(cwd);
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("./project", ctx);
@@ -399,8 +330,8 @@ describe("add-dir extension", () => {
     ]);
     expect(pi.appendedEntries).toEqual([
       {
-        type: "add-dir-state",
-        data: { dirs: [{ name: "project", path: canonicalProject }] },
+        entry: "add-dir-state",
+        options: { dirs: [{ name: "project", path: canonicalProject }] },
       },
     ]);
 
@@ -410,8 +341,10 @@ describe("add-dir extension", () => {
       level: "info",
     });
 
-    const result = await pi.events.get("before_agent_start")![0]({
+    const sections: Record<string, string> = {};
+    await pi.getEventHandlers("before_agent_start")[0]!({
       systemPrompt: "base prompt",
+      systemPromptOptions: { sections },
     });
     const expectedContext = [
       "Additional workspace roots registered by the user for this session:",
@@ -421,8 +354,29 @@ describe("add-dir extension", () => {
       "Use absolute paths when accessing these additional roots.",
     ].join("\n");
 
-    expect(result.systemPrompt).toContain("base prompt");
-    expect(result.systemPrompt).toContain(expectedContext);
+    expect(sections.additional_workspace_roots).toBe(expectedContext);
+
+    const forcedOptions = { forceSystemPrompt: "forced prompt", sections: {} };
+    await pi.getEventHandlers("before_agent_start")[0]!({
+      systemPrompt: "forced prompt",
+      systemPromptOptions: forcedOptions,
+    });
+    expect(forcedOptions.forceSystemPrompt).toBe(`forced prompt\n\n${expectedContext}`);
+  });
+
+  test("rejects non-directory paths without mutating state", async () => {
+    const cwd = await createTempDir();
+    const filePath = join(cwd, "notes.txt");
+    await writeFile(filePath, "hello");
+    const pi = await createStartedPi(cwd);
+
+    const { ctx, notifications } = createCommandContext(cwd);
+    await pi.commands.get("add-dir")!.handler("./notes.txt", ctx);
+
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]?.level).toBe("error");
+    expect(notifications[0]?.message).toStartWith("Not a directory:");
+    expect(pi.appendedEntries).toEqual([]);
   });
 
   test.each([
@@ -433,16 +387,11 @@ describe("add-dir extension", () => {
     ["Unicode and punctuation", "会社/調査+用 repo", "ghq:会社/調査+用 repo"],
     ["option-like query", "--help", "ghq:--help"],
   ])("registers a ghq repository by %s", async (_label, query, input) => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const repo = join(cwd, "github.com", "x-motemen", "ghq");
     await mkdir(repo, { recursive: true });
     const canonicalRepo = await realpath(repo);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    mockGhqList(query, `${canonicalRepo}\n`);
+    const pi = await createStartedPi(cwd, ghqListExec(query, `${canonicalRepo}\n`));
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler(input, ctx);
@@ -455,23 +404,18 @@ describe("add-dir extension", () => {
     ]);
     expect(pi.appendedEntries).toEqual([
       {
-        type: "add-dir-state",
-        data: { dirs: [{ name: "ghq", path: canonicalRepo }] },
+        entry: "add-dir-state",
+        options: { dirs: [{ name: "ghq", path: canonicalRepo }] },
       },
     ]);
   });
 
   test("accepts ghq prefix case-insensitively", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const repo = join(cwd, "github.com", "x-motemen", "ghq");
     await mkdir(repo, { recursive: true });
     const canonicalRepo = await realpath(repo);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    mockGhqList("ghq", `${canonicalRepo}\n`);
+    const pi = await createStartedPi(cwd, ghqListExec("ghq", `${canonicalRepo}\n`));
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("GHQ:ghq", ctx);
@@ -486,10 +430,9 @@ describe("add-dir extension", () => {
 
   test("rejects an empty ghq query before lookup", async () => {
     const cwd = await createTempDir();
-    const pi = await createStartedPi(cwd);
-    execFileImplementation = () => {
+    const pi = await createStartedPi(cwd, () => {
       throw new Error("ghq lookup should not run");
-    };
+    });
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("ghq:   ", ctx);
@@ -500,17 +443,13 @@ describe("add-dir extension", () => {
         level: "error",
       },
     ]);
+    expect(pi.execCalls).toEqual([]);
     expect(pi.appendedEntries).toEqual([]);
   });
 
   test("does not register a directory when ghq has no matches", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    mockGhqList("missing", "\n");
+    const pi = await createStartedPi(cwd, ghqListExec("missing", "\n"));
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("ghq:missing", ctx);
@@ -525,10 +464,6 @@ describe("add-dir extension", () => {
   });
 
   test("does not register a directory when ghq has multiple matches", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const left = join(cwd, "github.com", "left", "ghq");
     const right = join(cwd, "github.com", "right", "ghq");
@@ -536,8 +471,10 @@ describe("add-dir extension", () => {
     await mkdir(right, { recursive: true });
     const canonicalLeft = await realpath(left);
     const canonicalRight = await realpath(right);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    mockGhqList("ghq", `${canonicalLeft}\n${canonicalRight}\n`);
+    const pi = await createStartedPi(
+      cwd,
+      ghqListExec("ghq", `${canonicalLeft}\n${canonicalRight}\n`),
+    );
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
@@ -556,84 +493,48 @@ describe("add-dir extension", () => {
     expect(pi.appendedEntries).toEqual([]);
   });
 
-  test("reports ghq command failure without mutating registered directories", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
+  test("reports ghq command failure and fallback messages without mutating state", async () => {
     const cwd = await createTempDir();
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    let calledWith: { file: string; args: string[] } | undefined;
-    execFileImplementation = (file, args, _options, callback) => {
-      const child = new EventEmitter();
-      calledWith = { file, args };
-      callback(new Error("ghq failed"), "", "ghq stderr");
-      return child;
-    };
+    let mode: "stderr" | "throw-message" | "throw-empty" | "nonzero-empty" = "stderr";
+    const pi = await createStartedPi(cwd, () => {
+      if (mode === "stderr") return { code: 1, stdout: "", stderr: "ghq stderr" };
+      if (mode === "nonzero-empty") return { code: 1, stdout: "", stderr: "" };
+      if (mode === "throw-message") throw new Error("ghq not found");
+      throw new Error("");
+    });
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
-
-    expect(calledWith).toEqual({ file: "ghq", args: ["list", "-p", "--exact", "--", "ghq"] });
-    expect(notifications).toEqual([
-      {
-        message: "ghq リポジトリの検索に失敗しました: ghq stderr",
-        level: "error",
-      },
-    ]);
-    expect(pi.appendedEntries).toEqual([]);
-  });
-
-  test("reports ghq command failure fallback messages", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-
-    const { ctx, notifications } = createCommandContext(cwd);
-    execFileImplementation = (_file, _args, _options, callback) => {
-      const child = new EventEmitter();
-      callback(new Error("ghq not found"), "", "");
-      return child;
-    };
+    mode = "throw-message";
+    await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
+    mode = "throw-empty";
+    await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
+    mode = "nonzero-empty";
     await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
 
-    execFileImplementation = (_file, _args, _options, callback) => {
-      const child = new EventEmitter();
-      callback(new Error(""), "", "");
-      return child;
-    };
-    await pi.commands.get("add-dir")!.handler("ghq:ghq", ctx);
-
+    expect(pi.execCalls[0]).toEqual({
+      command: "ghq",
+      args: ["list", "-p", "--exact", "--", "ghq"],
+      options: {},
+    });
     expect(notifications).toEqual([
-      {
-        message: "ghq リポジトリの検索に失敗しました: ghq not found",
-        level: "error",
-      },
-      {
-        message: "ghq リポジトリの検索に失敗しました: ghq list command failed",
-        level: "error",
-      },
+      { message: "ghq リポジトリの検索に失敗しました: ghq stderr", level: "error" },
+      { message: "ghq リポジトリの検索に失敗しました: ghq not found", level: "error" },
+      { message: "ghq リポジトリの検索に失敗しました: ghq list command failed", level: "error" },
+      { message: "ghq リポジトリの検索に失敗しました: ghq list command failed", level: "error" },
     ]);
     expect(pi.appendedEntries).toEqual([]);
   });
 
   test("reports ghq registration failure without leaking through the outer handler", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const left = join(cwd, "left", "same-name");
     const missing = join(cwd, "missing", "same-name");
     await mkdir(left, { recursive: true });
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
+    const pi = await createStartedPi(cwd, ghqListExec("same-name", `${missing}\n`));
 
     const { ctx, notifications } = createCommandContext(cwd);
     await pi.commands.get("add-dir")!.handler("left/same-name", ctx);
-    mockGhqList("same-name", `${missing}\n`);
     await pi.commands.get("add-dir")!.handler("ghq:same-name", ctx);
 
     expect(notifications.at(-1)?.level).toBe("error");
@@ -643,32 +544,39 @@ describe("add-dir extension", () => {
     expect(pi.appendedEntries).toHaveLength(1);
   });
 
-  test("shows ghq usage when add-dir has no arguments", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
+  test("shows usage when add-dir or remove-dir has invalid or empty arguments", async () => {
     const cwd = await createTempDir();
+    const pi = await createStartedPi(cwd);
     const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("add-dir")!.handler("", ctx);
 
-    expect(notifications).toEqual([
-      {
-        message: "使い方: /add-dir <path> または /add-dir ghq:<repo>",
-        level: "error",
-      },
-    ]);
+    await pi.commands.get("add-dir")!.handler("", ctx);
+    await pi.commands.get("remove-dir")!.handler("", ctx);
+    await pi.commands.get("remove-dir")!.handler('"unterminated"', ctx);
+    await pi.commands.get("remove-dir")!.handler('"\\u00"', ctx);
+
+    expect(notifications[0]).toEqual({
+      message: "使い方: /add-dir <path> または /add-dir ghq:<repo>",
+      level: "error",
+    });
+    expect(notifications[1]).toEqual({
+      message: "使い方: /remove-dir <directory-name-or-path>",
+      level: "error",
+    });
+    expect(notifications[2]).toEqual({
+      message: "一致する登録ディレクトリがありません: unterminated",
+      level: "error",
+    });
+    expect(notifications[3]).toEqual({
+      message: "引用符付きの名前・パスは JSON 文字列で指定してください。",
+      level: "error",
+    });
   });
 
   test("does not mutate registered directories when persistence fails", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
     const cwd = await createTempDir();
     const project = join(cwd, "project");
     await mkdir(project);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
+    const pi = await createStartedPi(cwd);
 
     pi.appendEntry = () => {
       throw new Error("persist failed");
@@ -688,31 +596,33 @@ describe("add-dir extension", () => {
     });
   });
 
-  test("disambiguates duplicate basenames, skips occupied suffixes, and deduplicates by path", async () => {
+  test("disambiguates duplicate basenames, skips occupied suffixes, deduplicates by path, and removes JSON-quoted names", async () => {
     const cwd = await createTempDir();
     const left = join(cwd, "left", "same-name");
     const right = join(cwd, "right", "same-name");
     const occupied = join(cwd, "same-name-2");
+    const spaced = join(cwd, "space in name");
     await mkdir(left, { recursive: true });
     await mkdir(right, { recursive: true });
     await mkdir(occupied);
+    await mkdir(spaced);
     const canonicalLeft = await realpath(left);
     const canonicalRight = await realpath(right);
     const canonicalOccupied = await realpath(occupied);
-    const pi = await createStartedPi(cwd);
+    const canonicalSpaced = await realpath(spaced);
+    const pi = await createStartedPi(cwd, ghqListExec("same-name", `${canonicalRight}\n`));
     const { ctx, notifications } = createCommandContext(cwd);
 
     await pi.commands.get("add-dir")!.handler("left/same-name", ctx);
     await pi.commands.get("add-dir")!.handler("same-name-2", ctx);
-    mockGhqList("same-name", `${canonicalRight}\n`);
     await pi.commands.get("add-dir")!.handler("ghq:same-name", ctx);
     expect(notifications.at(-1)).toEqual({
       message: `ディレクトリを追加しました: same-name-3: ${canonicalRight}`,
       level: "info",
     });
     expect(pi.appendedEntries.at(-1)).toEqual({
-      type: "add-dir-state",
-      data: {
+      entry: "add-dir-state",
+      options: {
         dirs: [
           { name: "same-name", path: canonicalLeft },
           { name: "same-name-2", path: canonicalOccupied },
@@ -725,7 +635,12 @@ describe("add-dir extension", () => {
     expect(notifications.at(-1)?.message).toBe(
       `すでに登録済みです: same-name-3: ${canonicalRight}`,
     );
-    expect(pi.appendedEntries).toHaveLength(3);
+
+    await pi.commands.get("add-dir")!.handler(spaced, ctx);
+    expect(notifications.at(-1)?.message).toBe(
+      `ディレクトリを追加しました: space in name: ${canonicalSpaced}`,
+    );
+    await pi.commands.get("remove-dir")!.handler(JSON.stringify("space in name"), ctx);
     await pi.commands.get("remove-dir")!.handler("same-name-3", ctx);
     await pi.commands.get("list-dir")!.handler("", ctx);
     expect(notifications.at(-1)?.message).toBe(
@@ -734,549 +649,73 @@ describe("add-dir extension", () => {
     await expect(stat(right)).resolves.toBeTruthy();
   });
 
-  test("removes by name or path and persists the remaining directories", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
+  test("removes by name or path, suppresses notifications when hasUI is false, and updates on session_tree", async () => {
     const cwd = await createTempDir();
     const alpha = join(cwd, "alpha");
     const beta = join(cwd, "beta");
+    const plainFile = join(cwd, "plain.txt");
     await mkdir(alpha);
     await mkdir(beta);
+    await writeFile(plainFile, "file");
+    const canonicalAlpha = await realpath(alpha);
     const canonicalBeta = await realpath(beta);
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
+    const missingPermanent = join(cwd, "missing-permanent");
 
-    const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("add-dir")!.handler("alpha", ctx);
-    await pi.commands.get("add-dir")!.handler("beta", ctx);
-    await pi.commands.get("remove-dir")!.handler("alpha", ctx);
-
-    expect(notifications.at(-1)).toEqual({
-      message: `ディレクトリを削除しました。残り:\n- beta: ${canonicalBeta}`,
-      level: "info",
-    });
-    expect(pi.appendedEntries.at(-1)).toEqual({
-      type: "add-dir-state",
-      data: { dirs: [{ name: "beta", path: canonicalBeta }] },
-    });
-
-    await pi.commands.get("remove-dir")!.handler(canonicalBeta, ctx);
-    expect(notifications.at(-1)).toEqual({
-      message: "ディレクトリを削除しました。追加ディレクトリはありません。",
-      level: "info",
-    });
-  });
-
-  test("restores only valid session entries and drops stale temporary directories", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const existing = join(cwd, "existing");
-    await mkdir(existing);
-    const canonicalExisting = await realpath(existing);
-    const staleTemporary = join(cwd, "missing-temp");
-    const stalePermanent = join(cwd, "missing-permanent");
-
-    await pi.events.get("session_start")![0](
-      {},
+    const pi = setup();
+    await startSession(pi, cwd, [
       {
-        sessionManager: {
-          getEntries: () => [
-            {
-              type: "custom",
-              customType: "different",
-              data: { dirs: [{ name: "ignored", path: existing }] },
-            },
-            {
-              type: "custom",
-              customType: "add-dir-state",
-              data: {
-                dirs: [
-                  null,
-                  { name: "existing", path: canonicalExisting },
-                  { name: "bad" },
-                  { name: "tmp", path: staleTemporary, temporary: true },
-                  { name: "permanent", path: stalePermanent },
-                ],
-              },
-            },
+        type: "custom",
+        customType: "different",
+        data: { dirs: [{ name: "ignored", path: canonicalAlpha }] },
+      },
+      {
+        type: "custom",
+        customType: "add-dir-state",
+        data: {
+          dirs: [
+            null,
+            { name: "alpha", path: canonicalAlpha },
+            { name: "bad" },
+            { name: "file", path: plainFile },
+            { name: "missing", path: missingPermanent },
           ],
         },
       },
-    );
-
-    const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("list-dir")!.handler("", ctx);
-
-    expect(notifications.at(-1)).toEqual({
-      message: [`- existing: ${canonicalExisting}`, `- permanent: ${stalePermanent}`].join("\n"),
-      level: "info",
-    });
-  });
-
-  test("cleans restored temporary clone roots on shutdown except reload", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const tempRoot = await createTempDir("pi-github-workspace-");
-    const clone = join(tempRoot, "repo");
-    await mkdir(clone);
-    await pi.events.get("session_start")![0](
-      {},
-      {
-        sessionManager: {
-          getEntries: () => [
-            {
-              type: "custom",
-              customType: "add-dir-state",
-              data: {
-                dirs: [{ name: "repo", path: clone, temporary: true, tempRoot }],
-              },
-            },
-          ],
-        },
-      },
-    );
-
-    await pi.events.get("session_shutdown")![0]({ reason: "reload" });
-    await expect(stat(tempRoot)).resolves.toBeTruthy();
-
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
-    await expect(stat(tempRoot)).rejects.toThrow();
-  });
-
-  test("removing a temporary clone root deletes it before reload can orphan it", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const tempRoot = await createTempDir("pi-github-workspace-");
-    const clone = join(tempRoot, "repo");
-    await mkdir(clone);
-    await pi.events.get("session_start")![0](
-      {},
-      {
-        sessionManager: {
-          getEntries: () => [
-            {
-              type: "custom",
-              customType: "add-dir-state",
-              data: {
-                dirs: [{ name: "repo", path: clone, temporary: true, tempRoot }],
-              },
-            },
-          ],
-        },
-      },
-    );
-
-    const appendedEntries = pi.appendedEntries;
-    let rootExistedAtPersist: boolean | undefined;
-    pi.appendEntry = (type: string, data: unknown) => {
-      rootExistedAtPersist = existsSync(tempRoot);
-      appendedEntries.push({ type, data });
-    };
-
-    const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("remove-dir")!.handler("repo", ctx);
-
-    expect(rootExistedAtPersist).toBe(false);
-    expect(notifications.at(-1)).toEqual({
-      message: "ディレクトリを削除しました。追加ディレクトリはありません。",
-      level: "info",
-    });
-    expect(pi.appendedEntries.at(-1)).toEqual({ type: "add-dir-state", data: { dirs: [] } });
-    await expect(stat(tempRoot)).rejects.toThrow();
-
-    await pi.events.get("session_shutdown")![0]({ reason: "reload" });
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
-    await expect(stat(tempRoot)).rejects.toThrow();
-  });
-
-  test("keeps failed temporary cleanup roots tracked for shutdown retry", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const tempRoot = await createTempDir("pi-github-workspace-");
-    const clone = join(tempRoot, "repo");
-    const locked = join(clone, "locked");
-    await mkdir(locked, { recursive: true });
-    await writeFile(join(locked, "file.txt"), "content");
-    await chmod(locked, 0o500);
-    await pi.events.get("session_start")![0](
-      {},
-      {
-        sessionManager: {
-          getEntries: () => [
-            {
-              type: "custom",
-              customType: "add-dir-state",
-              data: {
-                dirs: [{ name: "repo", path: clone, temporary: true, tempRoot }],
-              },
-            },
-          ],
-        },
-      },
-    );
-
-    const { ctx } = createCommandContext(cwd);
-    await pi.commands.get("remove-dir")!.handler("repo", ctx);
-
-    expect(pi.appendedEntries.at(-1)).toEqual({ type: "add-dir-state", data: { dirs: [] } });
-    await expect(stat(tempRoot)).resolves.toBeTruthy();
-
-    await chmod(locked, 0o700);
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
-    await expect(stat(tempRoot)).rejects.toThrow();
-  });
-
-  test("drops restored temporary clone roots outside the managed temp area", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const unsafeRoot = await createTempDir();
-    const clone = join(unsafeRoot, "repo");
-    await mkdir(clone);
-    await pi.events.get("session_start")![0](
-      {},
-      {
-        sessionManager: {
-          getEntries: () => [
-            {
-              type: "custom",
-              customType: "add-dir-state",
-              data: {
-                dirs: [{ name: "repo", path: clone, temporary: true, tempRoot: cwd }],
-              },
-            },
-          ],
-        },
-      },
-    );
-
-    const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("list-dir")!.handler("", ctx);
-    expect(notifications.at(-1)).toEqual({
-      message: "追加ディレクトリは登録されていません。",
-      level: "info",
-    });
-
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
-    await expect(stat(cwd)).resolves.toBeTruthy();
-  });
-
-  test("github clone tool registers a GitHub tree URL subdirectory directly", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const tool = pi.tools.get("github_clone_workspace")!;
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-
-    execFileImplementation = (_file, args, _options, callback) => {
-      const child = new EventEmitter();
-      if (args[0] === "ls-remote") {
-        callback(
-          null,
-          [
-            "0000000000000000000000000000000000000000\trefs/heads/main",
-            "1111111111111111111111111111111111111111\trefs/heads/feature/deep",
-          ].join("\n"),
-          "",
-        );
-        return child;
-      }
-
-      if (args[0] === "clone") {
-        const targetPath = args.at(-1)!;
-        mkdir(join(targetPath, "packages", "edb-auto-name-session"), {
-          recursive: true,
-        }).then(
-          () => callback(null, "", ""),
-          (error) => callback(error, "", ""),
-        );
-        return child;
-      }
-
-      callback(new Error(`Unexpected git args: ${args.join(" ")}`), "", "");
-      return child;
-    };
-
-    const result = (await tool.execute(
-      "call",
-      {
-        url: "https://github.com/agnishcc/pi-extention-monorepo/tree/main/packages/edb-auto-name-session",
-        directoryName: "custom-clone",
-      },
-      undefined,
-      undefined,
-      { cwd },
-    )) as {
-      content: Array<{ type: "text"; text: string }>;
-      details: {
-        name: string;
-        path: string;
-        ref: string;
-        subPath: string;
-        tempRoot: string;
-      };
-    };
-
-    expect(result.details.name).toBe("edb-auto-name-session");
-    expect(result.details.ref).toBe("main");
-    expect(result.details.subPath).toBe("packages/edb-auto-name-session");
-    expect(result.details.path).toEndWith("/custom-clone/packages/edb-auto-name-session");
-    expect(result.content[0].text).toContain(`path: ${result.details.path}`);
-    expect(result.content[0].text).toContain("ref: main");
-    expect(result.content[0].text).toContain("subPath: packages/edb-auto-name-session");
-    expect(pi.appendedEntries.at(-1)).toEqual({
-      type: "add-dir-state",
-      data: {
-        dirs: [
-          {
-            name: "edb-auto-name-session",
-            path: result.details.path,
-            temporary: true,
-            tempRoot: result.details.tempRoot,
-          },
-        ],
-      },
-    });
-  });
-
-  test.each([
-    ["refs/heads/機能/調査+改善", "機能/調査+改善", "調査用 (copy)+1"],
-    ["refs/tags/v1+補修", "v1+補修", "repo;literal"],
-    ["refs/heads/調査\u00A0用", "調査\u00A0用", " leading and trailing "],
-  ])("clones advertised ref %s into a normal single-component directory name", async (advertised, ref, directoryName) => {
-    const cwd = await createTempDir();
-    const pi = await createStartedPi(cwd);
-    const gitCalls: string[][] = [];
-    execFileImplementation = (file, args, options, callback) => {
-      expect(file).toBe("git");
-      expect(options).toMatchObject({ timeout: 30_000 });
-      gitCalls.push(args);
-      const child = new EventEmitter();
-      if (args[0] === "ls-remote") {
-        callback(null, `0123456789abcdef\t${advertised}\n`, "");
-      } else if (args[0] === "clone") {
-        mkdir(args.at(-1)!, { recursive: true }).then(
-          () => callback(null, "", ""),
-          (error) => callback(error, "", ""),
-        );
-      } else {
-        callback(new Error(`Unexpected command: ${args.join(" ")}`), "", "");
-      }
-      return child;
-    };
-
-    const result = (await pi.tools
-      .get("github_clone_workspace")!
-      .execute(
-        "call",
-        { url: `https://github.com/owner/repo/tree/${encodeURIComponent(ref)}`, directoryName },
-        undefined,
-        undefined,
-        { cwd },
-      )) as CloneResult;
-    tempDirs.push(result.details.tempRoot);
-
-    expect(result.details.name).toBe(directoryName);
-    expect(result.details.path).toBe(join(await realpath(result.details.tempRoot), directoryName));
-    expect(result.details.ref).toBe(ref);
-    expect(gitCalls[1]).toEqual([
-      "clone",
-      "--depth",
-      "1",
-      "--filter=blob:none",
-      "--single-branch",
-      "--branch",
-      ref,
-      "https://github.com/owner/repo.git",
-      join(result.details.tempRoot, directoryName),
     ]);
-    const { ctx } = createCommandContext(cwd);
-    await pi.commands.get("remove-dir")!.handler(JSON.stringify(result.details.name), ctx);
-    expect((pi.appendedEntries.at(-1)?.data as { dirs: unknown[] }).dirs).toEqual([]);
-    await expect(stat(result.details.tempRoot)).rejects.toThrow();
-  });
 
-  test("duplicate cloned subtree names retain existing workspaces and clean only their owned roots", async () => {
-    const cwd = await createTempDir();
-    const existing = join(cwd, "shared");
-    await mkdir(existing);
-    const canonicalExisting = await realpath(existing);
-    const pi = await createStartedPi(cwd);
     const { ctx, notifications } = createCommandContext(cwd);
-    await pi.commands.get("add-dir")!.handler("shared", ctx);
-    execFileImplementation = (_file, args, _options, callback) => {
-      const child = new EventEmitter();
-      if (args[0] === "ls-remote") {
-        callback(null, "0123456789abcdef\trefs/heads/main\n", "");
-      } else if (args[0] === "clone") {
-        mkdir(join(args.at(-1)!, "packages", "shared"), { recursive: true }).then(
-          () => callback(null, "", ""),
-          (error) => callback(error, "", ""),
-        );
-      } else {
-        callback(new Error(`Unexpected command: ${args.join(" ")}`), "", "");
-      }
-      return child;
-    };
-
-    const tool = pi.tools.get("github_clone_workspace")!;
-    const params = { url: "https://github.com/owner/repo/tree/main/packages/shared" };
-    const first = (await tool.execute("first", params, undefined, undefined, {
-      cwd,
-    })) as CloneResult;
-    const second = (await tool.execute("second", params, undefined, undefined, {
-      cwd,
-    })) as CloneResult;
-    tempDirs.push(first.details.tempRoot, second.details.tempRoot);
-    expect(first.details.name).toBe("shared-2");
-    expect(second.details.name).toBe("shared-3");
-    const context = await pi.events.get("before_agent_start")![0]({ systemPrompt: "base" });
-    expect(context.systemPrompt).toContain(`- shared: ${canonicalExisting}`);
-    expect(context.systemPrompt).toContain(`- shared-2: ${first.details.path}`);
-    expect(context.systemPrompt).toContain(`- shared-3: ${second.details.path}`);
-
-    await pi.commands.get("remove-dir")!.handler("shared-2", ctx);
-    await expect(stat(first.details.tempRoot)).rejects.toThrow();
-    await expect(stat(second.details.path)).resolves.toBeTruthy();
-    await expect(stat(existing)).resolves.toBeTruthy();
     await pi.commands.get("list-dir")!.handler("", ctx);
-    expect(notifications.at(-1)?.message).toBe(
-      `- shared: ${canonicalExisting}\n- shared-3: ${second.details.path}`,
-    );
-    await pi.events.get("session_shutdown")![0]({ reason: "reload" });
-    await expect(stat(second.details.path)).resolves.toBeTruthy();
-    await pi.events.get("session_shutdown")![0]({ reason: "exit" });
-    await expect(stat(second.details.tempRoot)).rejects.toThrow();
-    await expect(stat(existing)).resolves.toBeTruthy();
-  });
+    expect(notifications.at(-1)).toEqual({
+      message: [`- alpha: ${canonicalAlpha}`, `- missing: ${missingPermanent}`].join("\n"),
+      level: "info",
+    });
 
-  test.each([
-    "",
-    ".",
-    "..",
-    "../escape",
-    "sub/directory",
-    "/absolute",
-    "bad\0name",
-  ])("rejects directoryName %j before invoking Git", async (directoryName) => {
-    const cwd = await createTempDir();
-    const pi = await createStartedPi(cwd);
-    const calls: string[][] = [];
-    execFileImplementation = (_file, args, _options, callback) => {
-      calls.push(args);
-      callback(new Error("Git must not run"), "", "");
-      return new EventEmitter();
-    };
-    await expect(
-      pi.tools
-        .get("github_clone_workspace")!
-        .execute(
-          "call",
-          { url: "https://github.com/owner/repo", directoryName },
-          undefined,
-          undefined,
-          { cwd },
-        ),
-    ).rejects.toThrow("Directory name");
-    expect(calls).toEqual([]);
-    expect(pi.appendedEntries).toEqual([]);
-  });
+    const headless = createCommandContext(cwd, false);
+    await pi.commands.get("remove-dir")!.handler(canonicalAlpha, headless.ctx);
+    expect(headless.notifications).toEqual([]);
 
-  test("github clone tool rejects subdirectories that resolve outside the clone", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
+    for (const handler of pi.getEventHandlers("session_tree")) {
+      await handler(
+        {},
+        {
+          cwd,
+          sessionManager: {
+            getBranch: () => [
+              {
+                type: "custom",
+                customType: "add-dir-state",
+                data: { dirs: [{ name: "beta", path: canonicalBeta }] },
+              },
+            ],
+          },
+        },
+      );
+    }
 
-    const cwd = await createTempDir();
-    const outside = await createTempDir();
-    const canonicalOutside = await realpath(outside);
-    const tool = pi.tools.get("github_clone_workspace")!;
-    await pi.events.get("session_start")![0]({}, { sessionManager: { getEntries: () => [] } });
-
-    execFileImplementation = (_file, args, _options, callback) => {
-      const child = new EventEmitter();
-      if (args[0] === "ls-remote") {
-        callback(null, "0000000000000000000000000000000000000000\trefs/heads/main", "");
-        return child;
-      }
-
-      if (args[0] === "clone") {
-        const targetPath = args.at(-1)!;
-        mkdir(targetPath, { recursive: true })
-          .then(
-            () => symlink(outside, join(targetPath, "escape"), "dir"),
-            (error) => Promise.reject(error),
-          )
-          .then(
-            () => callback(null, "", ""),
-            (error) => callback(error, "", ""),
-          );
-        return child;
-      }
-
-      callback(new Error(`Unexpected git args: ${args.join(" ")}`), "", "");
-      return child;
-    };
-
-    await expect(
-      tool.execute(
-        "call",
-        { url: "https://github.com/owner/repo/tree/main/escape" },
-        undefined,
-        undefined,
-        { cwd },
-      ),
-    ).rejects.toThrow(
-      `GitHub URL path resolves outside the cloned repository: ${canonicalOutside}`,
-    );
-    expect(pi.appendedEntries).toEqual([]);
-  });
-
-  test("github clone tool rejects unsupported URLs before cloning", async () => {
-    const extension = await loadExtension();
-    const pi = createFakePi();
-    extension(pi as never);
-
-    const cwd = await createTempDir();
-    const tool = pi.tools.get("github_clone_workspace")!;
-
-    await expect(
-      tool.execute("call", { url: "git@github.com:owner/repo.git" }, undefined, undefined, { cwd }),
-    ).rejects.toThrow(
-      "github_clone_workspace only accepts full https://github.com/owner/repo URLs.",
-    );
-    await expect(
-      tool.execute("call", { url: "https://example.com/owner/repo" }, undefined, undefined, {
-        cwd,
-      }),
-    ).rejects.toThrow("github_clone_workspace only accepts https://github.com URLs.");
-    await expect(
-      tool.execute(
-        "call",
-        { url: "https://github.com/owner/repo/blob/main/src/index.ts" },
-        undefined,
-        undefined,
-        { cwd },
-      ),
-    ).rejects.toThrow(
-      "GitHub blob URLs point to files and are not supported. Use the repository URL or a /tree/<ref>/<directory> URL instead.",
-    );
+    await pi.commands.get("list-dir")!.handler("", ctx);
+    expect(notifications.at(-1)).toEqual({
+      message: `- beta: ${canonicalBeta}`,
+      level: "info",
+    });
   });
 });
